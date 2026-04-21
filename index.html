@@ -1,0 +1,715 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{background:#2a2820;font-family:Arial,sans-serif;}
+canvas{display:block;}
+.ui{background:#1a1810;border-top:1px solid #3a3828;padding:8px 12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;}
+.btn{padding:6px 14px;border-radius:6px;border:1px solid;font-size:12px;font-weight:500;cursor:pointer;background:transparent;transition:all .15s;}
+.btn-go{color:#4caf50;border-color:#2a5a2a;} .btn-go:hover{background:#1a3a1a;}
+.btn-stop{color:#ef5350;border-color:#5a2a2a;} .btn-stop:hover{background:#3a1a1a;}
+.btn-rst{color:#90caf9;border-color:#2a4a6a;} .btn-rst:hover{background:#1a2a3a;}
+.stat{font-size:11px;color:#6a6a58;} .val{font-family:monospace;font-size:13px;font-weight:500;}
+.pv{color:#c8860a;} .cv{color:#90caf9;} .sv{color:#4caf50;}
+.badge{font-size:11px;padding:3px 8px;border-radius:4px;font-weight:500;}
+.b-off{background:#2a2a1e;color:#7a7a58;} .b-on{background:#0e2a0e;color:#4caf50;}
+.b-emg{background:#2a0e0e;color:#ef5350;}
+.spd{display:flex;align-items:center;gap:5px;margin-left:auto;font-size:11px;color:#6a6a58;}
+</style>
+</head>
+<body>
+<canvas id="c" width="680" height="420"></canvas>
+<div class="ui">
+  <button class="btn btn-go" onclick="startSim()">▶ PB1+PB2 Arrancar</button>
+  <button class="btn btn-stop" onclick="emergStop()">⏹ Paro emergencia</button>
+  <button class="btn btn-rst" onclick="resetSim()">↺ Reset</button>
+  <span class="stat">Estado:</span><span class="badge b-off" id="stBadge">DETENIDO</span>
+  <span class="stat">Presión:</span><span class="val pv" id="presV">0 bar</span>
+  <span class="stat">Ciclos:</span><span class="val cv" id="cycV">0</span>
+  <span class="stat">Bloques:</span><span class="val sv" id="blkV">0</span>
+  <div class="spd">Vel:<input type="range" min="1" max="5" value="2" step="1" id="spdR" style="width:70px;" oninput="spd=+this.value;document.getElementById('spdL').textContent=this.value+'×'"><span id="spdL" style="min-width:20px;">2×</span></div>
+</div>
+
+<script>
+const cv=document.getElementById('c'),cx=cv.getContext('2d');
+let W=680,H=420;
+let running=false,emg=false,spd=2,cyc=0,blk=0,pres=0;
+let timers=[],dfrInt=null,animFrame=null;
+let beltOff=0,drumRot=0;
+
+// ── STATE ──
+let st={
+  belt:false,
+  cyl1:0,   // 0=ret 1=ext
+  drum:false,
+  def:0,    // 0,1,2 active deflector
+  press:0,  // 0=up 1=down
+  eject:0,
+  stage:'idle',
+  pressure:0,
+  materials:[],   // {x,y,type,phase}
+  particles:[],   // falling from chutes
+  bales:[],       // output bales
+  pressPct:0,     // compression 0-1
+  rod1:0,rod2:0,rod4:0,
+  defAngles:[0,0,0],
+  ramH:0,
+  matInChamber:false,
+  baleReady:false,
+  workerL:{armL:0,armR:0},
+  workerR:{armL:0,armR:0},
+};
+
+// Colors
+const C={
+  wall:'#787870',floor:'#6a6a60',floorShadow:'#5a5a50',
+  steel:'#5a5a52',steel2:'#6e6e64',steelH:'#8a8a7a',steelD:'#3a3a32',
+  belt:'#1e3456',beltH:'#243e66',
+  hoseP:'#c8860a',hoseR:'#2a6a2a',
+  orange:'#c8860a',orangeL:'#e6a020',
+  red:'#8b1a1a',
+  plastic:'#1565C0',carton:'#6d4c41',metal:'#757575',
+  bale:'#4a3a6a',baleB:'#8b5cf6',
+  skin:'#c8a070',helmetY:'#e6b800',helmetO:'#ff8c00',
+  vest1:'#5a7a3a',vest2:'#4a5a4a',
+  pants1:'#3a5a8a',pants2:'#2a2a4a',
+};
+
+// ── DRAW HELPERS ──
+function rect(x,y,w,h,fill,stroke,sw=1,r=0){
+  cx.beginPath();
+  if(r>0){cx.roundRect(x,y,w,h,r);}else{cx.rect(x,y,w,h);}
+  cx.fillStyle=fill;cx.fill();
+  if(stroke){cx.strokeStyle=stroke;cx.lineWidth=sw;cx.stroke();}
+}
+function circle(x,y,r,fill,stroke,sw=1){
+  cx.beginPath();cx.arc(x,y,r,0,Math.PI*2);
+  cx.fillStyle=fill;cx.fill();
+  if(stroke){cx.strokeStyle=stroke;cx.lineWidth=sw;cx.stroke();}
+}
+function line(x1,y1,x2,y2,col,w=1,dash=[]){
+  cx.beginPath();cx.setLineDash(dash);cx.moveTo(x1,y1);cx.lineTo(x2,y2);
+  cx.strokeStyle=col;cx.lineWidth=w;cx.stroke();cx.setLineDash([]);
+}
+function txt(s,x,y,col,size=11,align='left',weight='normal'){
+  cx.font=`${weight} ${size}px Arial`;cx.fillStyle=col;cx.textAlign=align;cx.fillText(s,x,y);
+}
+function callout(s,x,y,col='#f0f0e8'){
+  cx.font='500 11px Arial';
+  const w=cx.measureText(s).width+14,h=20;
+  rect(x-w/2,y-h/2,w,h,'rgba(8,8,6,.82)','rgba(255,255,255,.22)',1,4);
+  txt(s,x,y+4,col,11,'center','500');
+}
+function leaderLine(x1,y1,x2,y2){
+  line(x1,y1,x2,y2,'rgba(255,255,255,.4)',0.7,[3,3]);
+}
+
+// ── DRAW BACKGROUND ──
+function drawBG(){
+  // sky/wall
+  cx.fillStyle=C.wall;cx.fillRect(0,0,W,240);
+  // perspective lines on wall
+  for(let i=0;i<6;i++){
+    line(0,40+i*32,W,40+i*32,'rgba(255,255,255,.04)',1);
+  }
+  // floor
+  cx.fillStyle=C.floor;cx.fillRect(0,240,W,H-240);
+  // floor grid perspective
+  cx.strokeStyle='rgba(0,0,0,.12)';cx.lineWidth=1;
+  for(let x=0;x<=W;x+=60){cx.beginPath();cx.moveTo(x,240);cx.lineTo(x+20,H);cx.stroke();}
+  for(let y=240;y<H;y+=30){line(0,y,W,y,'rgba(0,0,0,.08)',1);}
+  // horizon line
+  line(0,240,W,240,'rgba(0,0,0,.25)',1.5);
+}
+
+// ── HPU (bottom-left) ──
+function drawHPU(){
+  const x=18,y=H-130;
+  // tank
+  rect(x,y+36,118,68,C.steel,C.steelH,1.5,3);
+  rect(x+4,y+40,110,60,'#3a3a2a','#4a4a3a',1,2);
+  // warning diamond
+  cx.save();cx.translate(x+55,y+68);cx.rotate(Math.PI/4);
+  rect(-11,-11,22,22,C.orange,'#a06010',1,2);cx.restore();
+  txt('!',x+55,y+72,'#fff',13,'center','bold');
+  // gauges on tank
+  circle(x+18,y+56,8,'#1a1a14','#7a7a6a',1.5);
+  circle(x+18,y+56,5,'#0a0a08',null);
+  // needle
+  cx.save();cx.translate(x+18,y+56);cx.rotate((-0.8+pres/80*1.4)*Math.PI/2);
+  line(0,0,5,0,'#ef5350',1.5);cx.restore();
+  circle(x+18,y+56,2,'#ef5350',null);
+  // pipes/manifold
+  rect(x+80,y+46,12,26,'#2a2a22','#5a5a4a',1,2);
+  rect(x+78,y+58,18,8,'#3a3a2a','#5a5a4a',1,2);
+  // motor left
+  rect(x,y+12,52,28,'#2a2a22','#4a4a3a',1.5,4);
+  rect(x+4,y+16,44,20,'#1a1a12',null,0,3);
+  circle(x+8,y+26,5,'#3a3a2a','#5a5a4a',1);
+  circle(x+44,y+26,4,'#3a3a2a','#5a5a4a',1);
+  // motor right / pump
+  rect(x+56,y+18,50,22,'#2a2a22','#4a4a3a',1.5,3);
+  circle(x+80,y+29,7,'#3a3a2a','#5a5a4a',1.5);
+  circle(x+80,y+29,3,'#1a1a12',null);
+  // label
+  txt('Unidad de poder hidráulica',x,y+118,'#9a9a88',9);
+  txt('Motor · Bomba 15L/min · Depósito 50L',x,y+130,'#6a6a58',8);
+}
+
+// ── SAFETY PANEL ──
+function drawPanel(){
+  const x=22,y=100;
+  rect(x,y,52,76,'#2a2a22','#5a5a4a',1.5,4);
+  // screen
+  rect(x+6,y+6,40,22,'#050e18','#1a3050',1,2);
+  txt(st.stage==='idle'?'IDLE':st.stage==='emg'?'STOP':'RUN',x+26,y+21,
+    st.stage==='emg'?'#ef5350':'#4caf50',8,'center','bold');
+  // PE button (red mushroom)
+  circle(x+16,y+42,8,'#c62828','#e53935',1.5);
+  circle(x+16,y+42,5,'#e53935',null);
+  // PB1
+  circle(x+36,y+40,5.5,running?'#4caf50':'#1a3a1a','#2a5a2a',1.5);
+  if(running){cx.beginPath();cx.arc(x+36,y+40,5.5,0,Math.PI*2);cx.fillStyle='rgba(76,175,80,.3)';cx.fill();}
+  // PB2
+  circle(x+36,y+54,5.5,running?'#4caf50':'#1a3a1a','#2a5a2a',1.5);
+  // labels
+  txt('PE',x+16,y+56,'#9a6060',7,'center');
+  txt('PB1',x+36,y+36,'#609060',7,'center');
+  txt('PB2',x+36,y+68,'#609060',7,'center');
+}
+
+// ── HYDRAULIC HOSES ──
+function drawHoses(){
+  // main pressure line (orange, thick)
+  cx.beginPath();cx.moveTo(136,190);cx.lineTo(640,190);
+  cx.strokeStyle=st.belt?C.hoseP:'rgba(200,134,10,.4)';cx.lineWidth=3.5;cx.stroke();
+  // return line (green dashed)
+  cx.setLineDash([6,4]);
+  cx.beginPath();cx.moveTo(136,198);cx.lineTo(640,198);
+  cx.strokeStyle=st.belt?C.hoseR:'rgba(42,106,42,.3)';cx.lineWidth=2;cx.stroke();
+  cx.setLineDash([]);
+  // pressure label
+  if(st.belt){
+    txt('← 80/200 bar →',340,186,C.orange,8,'center');
+  }
+  // vertical drops to valves
+  [[220,190,190,160],[440,190,440,170],[560,190,560,175]].forEach(([x1,y1,x2,y2])=>{
+    line(x1,y1,x2,y2,st.belt?C.hoseP:'rgba(200,134,10,.3)',2);
+  });
+}
+
+// ── BELT + HOPPER ──
+function drawBeltAndHopper(){
+  // Belt frame
+  const bx=148,by=H-130,bw=238,bh=22;
+  rect(bx-8,by-4,bw+16,bh+8,'#2a3a2a','#3a4a3a',1.5,3);
+  // Belt surface with animation
+  cx.save();cx.rect(bx,by,bw,bh);cx.clip();
+  for(let i=-16;i<bw+16;i+=16){
+    const ox=(beltOff%16);
+    rect(bx+i+ox,by,14,bh,C.belt,null);
+    rect(bx+i+ox+14,by,2,bh,C.beltH,null);
+  }
+  cx.restore();
+  // rollers
+  cx.save();cx.translate(bx-2,by+bh/2);
+  for(let a=0;a<Math.PI*2;a+=Math.PI/3){
+    line(0,0,Math.cos(a+beltOff*0.2)*7,Math.sin(a+beltOff*0.2)*7,'#3a4a5a',1.5);
+  }
+  cx.restore();
+  circle(bx-2,by+bh/2,8,'#3a4a5a','#4a5a6a',1.5);
+  circle(bx+bw+2,by+bh/2,8,'#3a4a5a','#4a5a6a',1.5);
+  // Belt legs
+  [[170,bh],[250,bh],[340,bh]].forEach(([lx,_])=>{
+    rect(bx+lx-bx-4,by+bh,8,30,'#3a3a2a',null);
+    rect(bx+lx-bx-10,by+bh+30,20,8,'#3a3a2a',null);
+  });
+
+  // HOPPER
+  const hx=148,hy=H-220;
+  cx.beginPath();
+  cx.moveTo(hx-8,hy);cx.lineTo(hx+90,hy);
+  cx.lineTo(hx+78,hy+88);cx.lineTo(hx+4,hy+88);cx.closePath();
+  cx.fillStyle='#4a5e6e';cx.fill();
+  cx.strokeStyle='#5a7080';cx.lineWidth=2;cx.stroke();
+  // rim
+  rect(hx-10,hy-8,102,10,'#5a6e7e','#6a8090',1.5,2);
+  // frame legs
+  rect(hx+18,hy+88,6,36,'#3a3a2a',null);
+  rect(hx+58,hy+88,6,36,'#3a3a2a',null);
+  rect(hx+12,hy+122,20,8,'#2a2a1a',null,0,2);
+  rect(hx+52,hy+122,20,8,'#2a2a1a',null,0,2);
+  // material in hopper (colorful recyclables)
+  const mats=[
+    [hx+14,hy+18,'#1565C0',12,8],
+    [hx+30,hy+24,'#6d4c41',14,7],
+    [hx+50,hy+16,'#757575',9,9],
+    [hx+65,hy+20,'#1565C0',11,8],
+    [hx+20,hy+36,'#c62828',10,7],
+    [hx+40,hy+34,'#6d4c41',12,8],
+    [hx+62,hy+30,'#757575',13,8],
+    [hx+10,hy+48,'#1565C0',11,9],
+    [hx+34,hy+50,'#1565C0',10,7],
+    [hx+55,hy+46,'#6d4c41',13,8],
+    [hx+72,hy+52,'#c62828',9,9],
+  ];
+  mats.forEach(([mx,my,mc,mw,mh])=>{
+    rect(mx,my,mw,mh,mc,'rgba(0,0,0,.2)',0.5,2);
+  });
+  // funnel arrow showing material flow
+  if(st.belt){
+    cx.fillStyle='rgba(76,175,80,.6)';
+    cx.beginPath();cx.moveTo(hx+44,hy+80);cx.lineTo(hx+38,hy+70);cx.lineTo(hx+50,hy+70);cx.closePath();cx.fill();
+  }
+}
+
+// ── CYLINDER C1 ──
+function drawCylC1(){
+  const cx1=260,cy1=H-158;
+  // Valve D1
+  rect(cx1-22,cy1-32,52,14,st.rod1>0?C.orangeL:C.orange,'#a06010',1,3);
+  txt('D1 4/3',cx1+4,cy1-22,'#fff',8,'center','bold');
+  // body
+  rect(cx1-46,cy1-10,82,20,'#2a3a4a','#4a6a8a',1.5,3);
+  rect(cx1-48,cy1-12,8,24,'#3a5a7a',null,0,2);
+  rect(cx1+34,cy1-12,8,24,'#3a5a7a',null,0,2);
+  // rod
+  const rodExt=st.rod1*42;
+  if(rodExt>0){
+    rect(cx1+40,cy1-5,rodExt,10,'#7a9ab8','#9abcd8',1,2);
+    rect(cx1+40+rodExt,cy1-9,8,18,'#5a8ab0',null,0,1);
+  }
+}
+
+// ── CLASSIFIER ──
+function drawClassifier(){
+  const clx=400,cly=H-250;
+  // main housing
+  rect(clx,cly+80,148,90,'#3a3a32','#5a5a4a',1.5,2);
+  // drum (rotating)
+  cx.save();cx.translate(clx+74,cly+40);cx.rotate(drumRot);
+  rect(-62,-32,124,64,'#1e3a1e','#2a5a2a',1.5,4);
+  for(let i=-54;i<60;i+=12){
+    line(i,-32,i,32,'rgba(42,90,42,.8)',1);
+  }
+  cx.restore();
+  rect(clx,cly+8,148,64,'#1a2a1a','#2a5a2a',2,4);
+  // drum label
+  if(st.drum){
+    cx.save();cx.font='bold 8px Arial';cx.fillStyle='#4caf50';cx.textAlign='center';
+    cx.fillText('30-60 rpm',clx+74,cly+5);cx.restore();
+  }
+  // M1 motor
+  rect(clx+150,cly+22,36,28,'#1a2a3a','#3a5a7a',1.5,3);
+  txt('M1',clx+168,cly+33,'#90caf9',8,'center','500');
+  txt('Motor hid.',clx+168,cly+43,'#5a8ab0',7,'center');
+  line(clx+148,cly+36,clx+150,cly+36,'#5a8a9a',2);
+  // big horizontal cylinder C2
+  rect(clx+8,cly+90,132,22,'#2a3a4a','#3a5a7a',1.5,3);
+  rect(clx+6,cly+88,8,26,'#3a5a7a',null,0,2);
+  rect(clx+138,cly+88,8,26,'#3a5a7a',null,0,2);
+  // rod C2
+  if(st.rod2>0){
+    rect(clx+144,cly+95,st.rod2*24,12,'#7a9ab8','#9abcd8',1,2);
+  }
+  // Valve D2
+  rect(clx+50,cly+76,50,13,st.drum?C.orangeL:C.orange,'#a06010',1,3);
+  txt('D2 4/3',clx+75,cly+86,'#fff',8,'center','bold');
+  // deflectors
+  const defColors=['#1565C0','#6d4c41','#9e9e9e'];
+  const defLabels=['PLA','CAR','MET'];
+  [0,1,2].forEach(i=>{
+    const dx=clx+18+i*46,dy=cly+113;
+    cx.save();cx.translate(dx,dy);cx.rotate((st.defAngles[i]||0));
+    rect(-6,-2,14,4,defColors[i],'rgba(0,0,0,.3)',0.5,1);
+    cx.restore();
+  });
+  // output chutes
+  const chuteColors=[['#0d1e3a','#1565C0','#90caf9'],['#1e1008','#8d6e63','#d7ccc8'],['#141414','#757575','#e0e0e0']];
+  [0,1,2].forEach(i=>{
+    const cx2=clx+6+i*46,cy2=cly+130;
+    rect(cx2,cy2,38,44,chuteColors[i][0],chuteColors[i][1],1.5,0);
+    txt(defLabels[i],cx2+19,cy2+14,chuteColors[i][2],9,'center','bold');
+  });
+  // material falling into active chute
+  if(st.drum && st.particles.length>0){
+    st.particles.forEach(p=>{
+      const col=p.type===0?'#1565C0':p.type===1?'#6d4c41':'#9e9e9e';
+      rect(p.x,p.y,p.w,p.h,col,'rgba(0,0,0,.2)',0.5,2);
+    });
+  }
+}
+
+// ── PRESS ──
+function drawPress(){
+  const px=535,py=H-300;
+  // side columns (heavy steel)
+  rect(px,py,14,238,'#5a5a4a','#6a6a5a',1.5);
+  rect(px+106,py,14,238,'#5a5a4a','#6a6a5a',1.5);
+  // top beam
+  rect(px,py,120,16,'#6a6a5a','#7a7a6a',1.5);
+  // cylinder C3
+  rect(px+18,py+20,84,24,'#2a3a4a','#3a5a7a',2,3);
+  // piston rod / ram
+  const ramH=8+st.ramH*64;
+  rect(px+28,py+44,64,ramH,'#3a6a8a','#5a8aaa',1.5,0);
+  // guide rails
+  line(px+26,py+44,px+26,py+150,'#2a4a6a',1);
+  line(px+94,py+44,px+94,py+150,'#2a4a6a',1);
+  // chamber
+  rect(px+14,py+150,92,90,'#0e0e0a','#5a5a30',2,2);
+  // material in chamber
+  if(st.matInChamber){
+    const mh=Math.max(8,50-st.ramH*40);
+    rect(px+18,py+150+90-mh,84,mh,'#3a4a3a','#4a5a4a',1,2);
+    // pieces
+    [[px+22,py+215,'#1565C0',8,6],[px+36,py+210,'#6d4c41',10,7],[px+52,py+213,'#9e9e9e',7,7],[px+66,py+216,'#1565C0',9,6]].forEach(([mx,my,mc,mw,mh2])=>{
+      if(my>py+150){rect(mx,my,mw,mh2,mc,'rgba(0,0,0,.2)',0.5,2);}
+    });
+  }
+  // Pressure indicator
+  if(pres>0){
+    const pct=Math.min(pres/200,1);
+    rect(px+116,py+150,12,90,'#1a1a12','#3a3a2a',1,2);
+    const fillH=90*pct;
+    const col=pct<0.5?`rgb(${Math.round(42+180*pct*2)},${Math.round(106-60*pct*2)},42)`:
+              `rgb(${Math.round(222+20*(pct-.5)*2)},${Math.round(46+60*(1-pct)*2)},10)`;
+    rect(px+116,py+150+90-fillH,12,fillH,col,null);
+    txt(Math.round(pres)+'b',px+122,py+248,'#c8860a',8,'center','bold');
+  }
+  // D3 valve
+  rect(px+30,py+7,60,12,pres>150?'#ff6e20':C.orange,'#a06010',1,3);
+  txt('D3 4/3 200bar',px+60,py+16,'#fff',7,'center','bold');
+  // Safety guards (red)
+  rect(px,py+140,14,100,'#6a1010','#8a1a1a',1);
+  rect(px+106,py+140,14,100,'#6a1010','#8a1a1a',1);
+  txt('guardas',px+60,py+142,'#9a3030',7,'center');
+  // Pressure gauge
+  circle(px+130,py+40,12,'#1a1a14','#6a6a5a',1.5);
+  cx.save();cx.translate(px+130,py+40);cx.rotate((-0.8+Math.min(pres/200,1)*1.6)*Math.PI);
+  line(0,0,9,0,'#ef5350',1.5);cx.restore();
+  circle(px+130,py+40,2,'#ef5350',null);
+}
+
+// ── HPU2 + VALVE BLOCK (right) ──
+function drawHPU2(){
+  const x=600,y=H-160;
+  rect(x,y,74,98,'#3a3a32','#5a5a4a',1.5,3);
+  rect(x+4,y+4,66,60,'#2a2a22','#4a4a3a',1,2);
+  txt('Bomba hid.',x+37,y+18,'#8a8a72',8,'center');
+  txt('Filtros',x+37,y+30,'#6a6a58',8,'center');
+  txt('Válvulas',x+37,y+42,'#6a6a58',8,'center');
+  txt('Mangueras',x+37,y+54,'#6a6a58',8,'center');
+  // control panel on right
+  rect(x+56,y-84,44,84,'#2a2a22','#4a4a3a',1.5,3);
+  rect(x+60,y-80,36,22,'#050e18','#1a3050',1,2);
+  txt(running?'RUN':'STOP',x+78,y-66,running?'#4caf50':'#9a4040',8,'center','bold');
+  circle(x+66,y-50,5,'#c62828','#e53935',1);
+  circle(x+82,y-50,5,running?'#4caf50':'#1a3a1a','#2a5a2a',1);
+  circle(x+66,y-36,5,running&&pres>100?'#c8860a':'#1a1a0a','#3a3a1a',1);
+  circle(x+82,y-36,5,'#1a1a0a','#3a3a1a',1);
+  circle(x+74,y-20,5,blk>0?'#4caf50':'#1a1a0a','#2a5a2a',1);
+}
+
+// ── OUTPUT PLATFORM ──
+function drawOutput(){
+  const ox=582,oy=H-100;
+  // platform
+  rect(ox,oy,76,46,'#1a1020','#4a2a6a',2,3);
+  rect(ox+2,oy+2,72,42,'#150c1e',null,0,2);
+  // legs
+  rect(ox+4,oy+46,8,28,'#3a2a4a',null);
+  rect(ox+64,oy+46,8,28,'#3a2a4a',null);
+  rect(ox,oy+72,80,8,'#2a1a3a',null,0,2);
+  // Ejection cylinder C4
+  rect(ox-52,oy+14,52,16,'#2a3a4a','#3a5a7a',1.5,3);
+  if(st.rod4>0){
+    rect(ox-52,oy+19,52+st.rod4*20,6,'#6a8aaa',null,0,2);
+  }
+  // D4 valve
+  rect(ox-46,oy+4,40,10,st.rod4>0?'#a070ff':C.orange,'#5a3a9a',1,3);
+  txt('D4 4/2',ox-26,oy+12,'#fff',7,'center','bold');
+  // BALES on platform
+  st.bales.forEach((b,i)=>{
+    const bx=ox+6+i*36,by2=oy+6;
+    rect(bx,by2,32,30,C.bale,C.baleB,1.5,3);
+    // compressed material texture
+    for(let r=0;r<3;r++){
+      for(let c2=0;c2<3;c2++){
+        const bc=['#1a2a4a','#3a2a1a','#2a2a2a'][(r+c2)%3];
+        rect(bx+2+c2*10,by2+2+r*9,9,8,bc,null,0,1);
+      }
+    }
+    txt('400×400',bx+16,by2+36,'#ce93d8',7,'center');
+  });
+  // label
+  txt('Plataforma receptora',ox+38,oy+86,'#9a8aaa',8,'center');
+}
+
+// ── WORKERS ──
+function drawWorker(x,y,helmetColor,vestColor,pantsColor,al,ar,flipped=false){
+  cx.save();if(flipped){cx.scale(-1,1);cx.translate(-x*2,0);}
+  // helmet
+  cx.beginPath();cx.ellipse(x,y,11,7,0,Math.PI,0);
+  cx.fillStyle=helmetColor;cx.fill();
+  // head
+  circle(x,y+4,9,C.skin,null);
+  // vest/body
+  rect(x-11,y+13,22,28,vestColor,'rgba(0,0,0,.2)',0.5,2);
+  // arms
+  cx.save();cx.translate(x-11,y+16);cx.rotate(al);
+  rect(0,0,8,20,vestColor,null,0,2);cx.restore();
+  cx.save();cx.translate(x+3,y+16);cx.rotate(ar);
+  rect(0,0,8,20,vestColor,null,0,2);cx.restore();
+  // pants
+  rect(x-10,y+41,9,18,pantsColor,null,0,2);
+  rect(x+1,y+41,9,18,pantsColor,null,0,2);
+  // feet
+  rect(x-12,y+58,12,8,'#1a1010',null,0,2);
+  rect(x+1,y+58,12,8,'#1a1010',null,0,2);
+  cx.restore();
+}
+
+// ── CALLOUT LABELS ──
+function drawLabels(){
+  // Hopper
+  leaderLine(200,H-228,200,52);
+  callout('Tolva de alimentación',200,46);
+  // Classifier
+  leaderLine(474,H-248,474,46);
+  callout('Sistema de clasificación',474,40);
+  // Compuertas
+  leaderLine(430,H-208,340,72);
+  callout('Compuertas hidráulicas',310,68);
+  // Tambor
+  leaderLine(474,H-238,502,72);
+  callout('Tambor giratorio',530,68);
+  // Press/Expulsion
+  leaderLine(592,H-290,592,40);
+  callout('Cámara de expulsión',592,34);
+  // Sensors
+  leaderLine(310,H-118,310,H-90);
+  callout('Sensores',310,H-86);
+  // C4
+  leaderLine(560,H-86,560,H-62);
+  callout('Cilindro de expulsión C4',560,H-58);
+  // HPU label
+  leaderLine(78,H-148,42,H-120);
+  callout('Unidad de poder hidráulica',72,H-116);
+}
+
+// ── MATERIAL FLOW (animated pieces on belt) ──
+function drawMaterialOnBelt(){
+  if(!st.belt)return;
+  st.materials.forEach(m=>{
+    const col=m.type===0?C.plastic:m.type===1?C.carton:C.metal;
+    rect(m.x,m.y,m.w,m.h,col,'rgba(0,0,0,.25)',0.5,2);
+  });
+}
+
+// ── MAIN DRAW ──
+function draw(){
+  cx.clearRect(0,0,W,H);
+  drawBG();
+  drawHoses();
+  drawHPU();
+  drawPanel();
+  drawBeltAndHopper();
+  drawCylC1();
+  drawClassifier();
+  drawPress();
+  drawHPU2();
+  drawOutput();
+  drawMaterialOnBelt();
+  // Worker LEFT (loading, casco amarillo)
+  const wlAl = st.workerL ? Math.sin(Date.now()/300)*0.35 : 0;
+  const wlAr = st.workerL ? -Math.sin(Date.now()/300)*0.3 : 0;
+  drawWorker(208,H-198,C.helmetY,C.vest1,C.pants1,wlAl,wlAr);
+  // Worker RIGHT (collecting blocks, casco amarillo más oscuro)
+  const wrAl = st.workerR ? Math.sin(Date.now()/250)*0.4 : 0;
+  const wrAr = st.workerR ? -Math.sin(Date.now()/250)*0.35 : 0;
+  drawWorker(630,H-122,C.helmetY,C.vest2,C.pants2,wrAl,wrAr,true);
+  drawLabels();
+  // Stage info
+  const stageMap={
+    idle:'Esperando PB1 + PB2',
+    hpu:'HPU presuriza circuito',
+    est1:'Est.1 — C1 alimenta material',
+    est2:'Est.2 — Clasificando material',
+    est3:'Est.3 — Prensado 200 bar · 150 kN',
+    eject:'Est.4 — Expulsión del bloque',
+    done:`Ciclo #${cyc} completo`,
+    emg:'⚠ Paro de emergencia activo',
+  };
+  const stageColor={idle:'#6a6a58',hpu:C.orange,est1:'#90caf9',est2:'#4caf50',est3:C.orange,eject:'#ce93d8',done:'#4caf50',emg:'#ef5350'};
+  rect(0,H-26,W,26,'rgba(0,0,0,.6)',null);
+  txt(stageMap[st.stage]||'',W/2,H-10,stageColor[st.stage]||'#aaa',12,'center','500');
+}
+
+// ── ANIMATION LOOP ──
+function loop(){
+  if(st.belt){beltOff+=2*spd;}
+  if(st.drum){drumRot+=0.04*spd;}
+  // update material positions
+  if(st.belt){
+    st.materials.forEach(m=>{m.x+=1.4*spd;});
+    st.materials=st.materials.filter(m=>m.x<400);
+  }
+  // update particles (falling into chutes)
+  if(st.drum){
+    st.particles.forEach(p=>{p.y+=1.5*spd;p.x+=(Math.random()-.5)*0.5;});
+    st.particles=st.particles.filter(p=>p.y<H-130);
+    if(Math.random()<0.12){
+      const types=[0,1,2];
+      const t=types[Math.floor(Math.random()*3)];
+      const dx=400+8+st.def*46+Math.random()*30;
+      st.particles.push({x:dx,y:H-200,w:8+Math.random()*6,h:6+Math.random()*4,type:t});
+    }
+  }
+  draw();
+  animFrame=requestAnimationFrame(loop);
+}
+
+// ── DELAY ──
+function delay(ms){return new Promise(r=>{const t=setTimeout(r,Math.round(ms/spd));timers.push(t);});}
+function rampPres(to,ms){
+  return new Promise(r=>{
+    const from=pres,steps=20,dt=ms/spd/steps;let i=0;
+    const iv=setInterval(()=>{
+      i++;pres=from+(to-from)*Math.min(i/steps,1);
+      document.getElementById('presV').textContent=Math.round(pres)+' bar';
+      if(i>=steps){clearInterval(iv);pres=to;r();}
+    },dt);timers.push(iv);
+  });
+}
+
+// ── SPAWN MATERIALS ON BELT ──
+function spawnMaterials(){
+  if(!running)return;
+  const types=[0,1,2,0,1,2,0];
+  types.forEach((t,i)=>{
+    const t2=setTimeout(()=>{
+      if(!running)return;
+      st.materials.push({x:155+i*8,y:H-148,w:12+Math.random()*6,h:8+Math.random()*4,type:t});
+    },i*200/spd);
+    timers.push(t2);
+  });
+}
+
+// ── MAIN CYCLE ──
+async function doCycle(){
+  if(!running)return;
+
+  // HPU
+  st.stage='hpu';
+  document.getElementById('stBadge').textContent='CICLO EN CURSO';
+  document.getElementById('stBadge').className='badge b-on';
+  await rampPres(80,700);
+
+  // EST 1
+  if(!running)return;
+  st.stage='est1';
+  st.belt=true;
+  st.workerL=true;
+  st.rod1=0;
+  spawnMaterials();
+  await delay(300);
+  // C1 extends
+  for(let i=0;i<=10;i++){st.rod1=i/10;await delay(60);}
+  await delay(600);
+  for(let i=10;i>=0;i--){st.rod1=i/10;await delay(40);}
+  await delay(400);
+
+  // EST 2
+  if(!running)return;
+  st.stage='est2';
+  st.drum=true;
+  st.rod2=0;
+  for(let i=0;i<=8;i++){st.rod2=i/8;await delay(50);}
+  // cycle deflectors
+  for(let d2=0;d2<9;d2++){
+    if(!running)break;
+    st.def=d2%3;
+    st.defAngles=[0,0,0];
+    st.defAngles[st.def]=0.6;
+    await delay(350);
+  }
+  st.defAngles=[0,0,0];
+  st.drum=false;
+  st.particles=[];
+  for(let i=8;i>=0;i--){st.rod2=i/8;await delay(40);}
+  await delay(400);
+
+  // EST 3
+  if(!running)return;
+  st.stage='est3';
+  st.matInChamber=true;
+  await rampPres(200,900);
+  // ram down
+  for(let i=0;i<=20;i++){st.ramH=i/20;await delay(60);}
+  await delay(900);
+  // ram up
+  for(let i=20;i>=0;i--){st.ramH=i/20;await delay(40);}
+  await delay(400);
+
+  // EST 4 — EJECT
+  if(!running)return;
+  st.stage='eject';
+  st.workerR=true;
+  st.matInChamber=false;
+  await rampPres(80,400);
+  for(let i=0;i<=10;i++){st.rod4=i/10;await delay(60);}
+  blk++;
+  document.getElementById('blkV').textContent=blk;
+  if(st.bales.length<2){st.bales.push({});}
+  await delay(500);
+  for(let i=10;i>=0;i--){st.rod4=i/10;await delay(40);}
+  await delay(300);
+
+  // DONE
+  if(!running)return;
+  cyc++;
+  document.getElementById('cycV').textContent=cyc;
+  st.stage='done';
+  st.belt=false;st.materials=[];
+  st.workerL=false;st.workerR=false;
+  await rampPres(0,500);
+  await delay(800);
+  if(running){st.stage='hpu';doCycle();}
+}
+
+// ── CONTROLS ──
+function startSim(){
+  if(running||emg)return;
+  running=true;emg=false;
+  doCycle();
+}
+function emergStop(){
+  emg=true;running=false;
+  timers.forEach(t=>{clearTimeout(t);clearInterval(t);});timers=[];
+  if(dfrInt){clearInterval(dfrInt);dfrInt=null;}
+  st.stage='emg';st.belt=false;st.drum=false;
+  st.rod1=0;st.rod2=0;st.rod4=0;st.ramH=0;
+  st.materials=[];st.particles=[];st.defAngles=[0,0,0];
+  st.workerL=false;st.workerR=false;
+  pres=0;document.getElementById('presV').textContent='0 bar';
+  document.getElementById('stBadge').textContent='PARO EMERGENCIA';
+  document.getElementById('stBadge').className='badge b-emg';
+}
+function resetSim(){
+  emergStop();emg=false;cyc=0;blk=0;
+  st.bales=[];st.matInChamber=false;
+  document.getElementById('cycV').textContent='0';
+  document.getElementById('blkV').textContent='0';
+  document.getElementById('stBadge').textContent='LISTO';
+  document.getElementById('stBadge').className='badge b-off';
+  st.stage='idle';
+}
+
+// start loop
+loop();
+</script>
+</body>
+</html>
